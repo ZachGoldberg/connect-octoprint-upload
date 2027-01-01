@@ -1,6 +1,8 @@
 package main
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,6 +15,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/prusa3d/prusa-connect/sdk/storageapi"
 )
@@ -101,6 +104,24 @@ func (m *module) upload(w http.ResponseWriter, r *http.Request) {
 	defer held.Close()
 
 	relative := path.Join(received.folder, received.filename)
+	if received.print && settings.SendPrintsToQueue {
+		var nonce [16]byte
+		if _, err := rand.Read(nonce[:]); err != nil {
+			m.fail(w, r, err)
+			return
+		}
+		ext := path.Ext(received.filename)
+		stem := strings.TrimSuffix(received.filename, ext)
+		// Disk storage stages as "." + name + ".part-" + 26 random bytes.
+		limit := 222 - 1 - hex.EncodedLen(len(nonce)) - len(ext)
+		if len(stem) > limit {
+			stem = stem[:limit]
+			for !utf8.ValidString(stem) {
+				stem = stem[:len(stem)-1]
+			}
+		}
+		relative = path.Join(received.folder, stem+"-"+hex.EncodeToString(nonce[:])+ext)
+	}
 
 	saved, err := connect.store(r.Context(), token, settings.Storage, path.Join(settings.Folder, relative), held, received.size)
 	if err != nil {
@@ -111,7 +132,12 @@ func (m *module) upload(w http.ResponseWriter, r *http.Request) {
 
 	logged := []any{"printer", printerLabel(found), "file", saved.Path, "bytes", saved.Bytes, "print", received.print}
 
-	if received.print {
+	if received.print && settings.SendPrintsToQueue {
+		if err := connect.enqueue(r.Context(), token, found.ID, settings.Storage, saved.Path); err != nil {
+			m.fail(w, r, fmt.Errorf("file stored at %s/%s; queue request failed or its outcome is unknown; check the queue before retrying: %w", settings.Storage, saved.Path, err))
+			return
+		}
+	} else if received.print {
 		started, printErr := connect.print(r.Context(), token, found.ID, printRequest{
 			Storage: settings.Storage,
 			Source:  saved.Path,

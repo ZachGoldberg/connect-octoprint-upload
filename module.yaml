@@ -18,7 +18,7 @@ summary: Lets PrusaSlicer 2.x send and print G-code through this server using it
 codeowner: Zach Goldberg
 issue_tracker: https://github.com/ZachGoldberg/connect-octoprint-upload/issues
 kind: sink
-version: 0.1.1
+version: 0.1.2
 license: MIT
 contract_major: 1
 openapi: openapi.json
@@ -53,6 +53,10 @@ options:
     type: string
     default: "slicer-uploads"
     summary: The folder inside that storage the uploads go into.
+  - key: send_prints_to_queue
+    type: bool
+    default: "false"
+    summary: Send prints to the queue.
   - key: printer_storage
     type: string
     default: "usb"

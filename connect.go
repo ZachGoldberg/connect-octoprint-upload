@@ -190,3 +190,78 @@ func (c *connectClient) do(ctx context.Context, token, method, path string, quer
 
 	return nil
 }
+
+// enqueue asks the queue as the slicer user. A lost response may follow a successful enqueue.
+func (c *connectClient) enqueue(ctx context.Context, token, deviceID, storage, file string) error {
+	body, err := json.Marshal(map[string]string{"storage": storage, "path": file})
+	if err != nil {
+		return err
+	}
+	target := c.base.JoinPath("api/v1/modules", "com.github.aux.prusa3d.simple-queue", "printers", url.PathEscape(deviceID), "entries")
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, target.String(), bytes.NewReader(body))
+	if err != nil {
+		return &httpError{http.StatusBadGateway, "invalid queue request"}
+	}
+	request.Header.Set("Authorization", "Bearer "+token)
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set("Accept", "application/json")
+	response, err := c.http.Do(request)
+	if err != nil {
+		return &httpError{http.StatusBadGateway, "queue response unavailable"}
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusCreated {
+		status := response.StatusCode
+		if status < 400 || status > 599 {
+			status = http.StatusBadGateway
+		}
+		message := "queue did not confirm the request"
+		var problem struct {
+			Code string `json:"code"`
+		}
+		raw, readErr := io.ReadAll(io.LimitReader(response.Body, 4097))
+		if readErr == nil && len(raw) <= 4096 && json.Unmarshal(raw, &problem) == nil {
+			// Only fixed, known codes and explanations are safe to echo from a remote response.
+			reasons := map[string]string{
+				"simple-queue/QUEUE_FULL":        "the printer's queue is full",
+				"simple-queue/NOT_A_PERSON":      "only a person may add to a queue",
+				"simple-queue/NOT_OPERATOR":      "you may not print on this printer",
+				"simple-queue/FILE_DENIED":       "you may not read that storage",
+				"simple-queue/FILE_NOT_FOUND":    "the stored file was not found",
+				"simple-queue/PRINTER_NOT_FOUND": "the printer was not found",
+				"simple-queue/NOT_READY":         "the queue module is still starting",
+				"simple-queue/STORE_FAILED":      "the queue could not be saved",
+				"simple-queue/ACCESS_UNKNOWN":    "the server did not confirm your permissions",
+				"simple-queue/PRINTER_UNKNOWN":   "the server did not answer about the printer",
+				"simple-queue/INVALID":           "the queue did not accept the request",
+				"simple-queue/NOT_PRINTABLE":     "the file is not a print file",
+			}
+			if reason, ok := reasons[problem.Code]; ok && !strings.Contains(problem.Code, token) && !strings.Contains(reason, token) {
+				message += ": " + reason + " (" + problem.Code + ")"
+			}
+		}
+		return &httpError{status, message}
+	}
+	var answer struct {
+		Device  string `json:"device_id"`
+		Entries []struct {
+			ID      string `json:"id"`
+			Storage string `json:"storage"`
+			Path    string `json:"path"`
+		} `json:"entries"`
+		History []struct {
+			ID      string `json:"id"`
+			Storage string `json:"storage"`
+			Path    string `json:"path"`
+		} `json:"history"`
+	}
+	data, err := io.ReadAll(io.LimitReader(response.Body, (1<<20)+1))
+	if err == nil && len(data) <= 1<<20 && json.Unmarshal(data, &answer) == nil && answer.Device == deviceID {
+		for _, entry := range append(answer.Entries, answer.History...) {
+			if strings.TrimSpace(entry.ID) != "" && entry.Storage == storage && entry.Path == file {
+				return nil
+			}
+		}
+	}
+	return &httpError{http.StatusBadGateway, "queue returned an invalid response"}
+}
