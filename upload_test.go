@@ -11,10 +11,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
+	"unicode/utf8"
 )
 
 const goodToken = "connect-credential-for-tests"
@@ -24,13 +26,19 @@ type fakeConnect struct {
 	t        *testing.T
 	printers []device
 
-	mu          sync.Mutex
-	stored      map[string][]byte // storage/path -> bytes
-	storedHash  map[string]string
-	prints      []printRequest
-	printDevice []string
-	refuseStart bool
-	status      int // when set, every call answers this status
+	mu            sync.Mutex
+	stored        map[string][]byte // storage/path -> bytes
+	storedHash    map[string]string
+	prints        []printRequest
+	printDevice   []string
+	storeConflict bool
+	queueStatus   int
+	queueBody     string
+	storageDir    string
+	queues        []map[string]string
+	queueDevices  []string
+	refuseStart   bool
+	status        int // when set, every call answers this status
 }
 
 func newFakeConnect(t *testing.T, printers ...device) (*fakeConnect, *httptest.Server) {
@@ -62,6 +70,13 @@ func (f *fakeConnect) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case r.Method == http.MethodPut && strings.HasPrefix(r.URL.Path, "/api/v1/storages/") && strings.HasSuffix(r.URL.Path, "/content"):
 		storage := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/api/v1/storages/"), "/content")
 		target := r.URL.Query().Get("path")
+		if f.storageDir != "" {
+			temp := "." + path.Base(target) + ".part-" + strings.Repeat("A", 26)
+			if err := os.WriteFile(filepath.Join(f.storageDir, temp), []byte("x"), 0600); err != nil {
+				problem(w, http.StatusInternalServerError, "storage/error", err.Error())
+				return
+			}
+		}
 
 		if r.ContentLength < 0 {
 			problem(w, http.StatusLengthRequired, "core.validation/LENGTH_REQUIRED", "An upload names its length")
@@ -79,11 +94,36 @@ func (f *fakeConnect) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 
 		f.mu.Lock()
+		if _, exists := f.stored[storage+"/"+target]; exists || f.storeConflict {
+			f.mu.Unlock()
+			problem(w, http.StatusConflict, "storage/FILE_NAME_TAKEN", "Name taken")
+			return
+		}
 		f.stored[storage+"/"+target] = body
 		f.storedHash[storage+"/"+target] = hex.EncodeToString(hash.Sum(nil))
 		f.mu.Unlock()
 
 		writeJSON(w, http.StatusOK, map[string]any{"path": target, "bytes": len(body)})
+	case r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/api/v1/modules/com.github.aux.prusa3d.simple-queue/printers/") && strings.HasSuffix(r.URL.Path, "/entries"):
+		if f.queueStatus != 0 {
+			if f.queueBody != "" {
+				w.WriteHeader(f.queueStatus)
+				_, _ = io.WriteString(w, f.queueBody)
+			} else {
+				problem(w, f.queueStatus, "queue/refused", "Queue refused")
+			}
+			return
+		}
+		var entry map[string]string
+		if err := json.NewDecoder(r.Body).Decode(&entry); err != nil {
+			f.t.Fatal(err)
+		}
+		f.mu.Lock()
+		f.queues = append(f.queues, entry)
+		deviceID := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/api/v1/modules/com.github.aux.prusa3d.simple-queue/printers/"), "/entries")
+		f.queueDevices = append(f.queueDevices, deviceID)
+		f.mu.Unlock()
+		writeJSON(w, http.StatusCreated, map[string]any{"device_id": deviceID, "entries": []any{map[string]string{"id": "entry-1", "storage": entry["storage"], "path": entry["path"]}}})
 	case r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/api/v1/devices/") && strings.HasSuffix(r.URL.Path, "/print"):
 		var request printRequest
 		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
@@ -535,4 +575,145 @@ func TestSecondFilePartIsRefused(t *testing.T) {
 	}
 
 	assertNoLeftovers(t, dataDir)
+}
+
+func TestQueueUploadPreservesRepeatedFilenames(t *testing.T) {
+	fake, connect := newFakeConnect(t, coreOne)
+	m, server, _ := newTestModule(t, connect.URL)
+	m.settings.SendPrintsToQueue = true
+	for _, content := range []string{"first", "second"} {
+		body, kind := prusaSlicerUpload(t, true, "", "part.gcode", []byte(content))
+		status, answer := send(t, http.MethodPost, server.URL+"/api/files/local", goodToken, kind, body)
+		if status != http.StatusCreated {
+			t.Fatalf("%d %s", status, answer)
+		}
+	}
+	if len(fake.queues) != 2 || len(fake.prints) != 0 || fake.queues[0]["path"] == fake.queues[1]["path"] {
+		t.Fatalf("queues=%v prints=%v", fake.queues, fake.prints)
+	}
+	if string(fake.stored["local/"+fake.queues[0]["path"]]) != "first" || string(fake.stored["local/"+fake.queues[1]["path"]]) != "second" {
+		t.Fatalf("stored=%v", fake.stored)
+	}
+}
+
+func TestQueueFailuresLeaveStoredFileAndNeverPrint(t *testing.T) {
+	for _, status := range []int{http.StatusForbidden, http.StatusNotFound} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			fake, connect := newFakeConnect(t, coreOne)
+			fake.queueStatus = status
+			m, server, _ := newTestModule(t, connect.URL)
+			m.settings.SendPrintsToQueue = true
+			body, kind := prusaSlicerUpload(t, true, "", "part.gcode", []byte("G28"))
+			got, answer := send(t, http.MethodPost, server.URL+"/api/files/local", goodToken, kind, body)
+			if got != status || !strings.Contains(answer, "stored") || len(fake.stored) != 1 || len(fake.prints) != 0 {
+				t.Fatalf("%d %s stored=%v prints=%v", got, answer, fake.stored, fake.prints)
+			}
+		})
+	}
+}
+
+func TestQueueModeUploadOnlyDoesNotEnqueue(t *testing.T) {
+	fake, connect := newFakeConnect(t, coreOne)
+	m, server, _ := newTestModule(t, connect.URL)
+	m.settings.SendPrintsToQueue = true
+	body, kind := prusaSlicerUpload(t, false, "", "part.gcode", []byte("G28"))
+	status, answer := send(t, http.MethodPost, server.URL+"/api/files/local", goodToken, kind, body)
+	if status != http.StatusCreated || len(fake.queues) != 0 || len(fake.prints) != 0 || string(fake.stored["local/slicer-uploads/part.gcode"]) != "G28" {
+		t.Fatalf("%d %s", status, answer)
+	}
+}
+
+func TestQueueStorageCollisionDoesNotEnqueueOrOverwrite(t *testing.T) {
+	fake, connect := newFakeConnect(t, coreOne)
+	fake.storeConflict = true
+	m, server, _ := newTestModule(t, connect.URL)
+	m.settings.SendPrintsToQueue = true
+	body, kind := prusaSlicerUpload(t, true, "", "part.gcode", []byte("G28"))
+	status, answer := send(t, http.MethodPost, server.URL+"/api/files/local", goodToken, kind, body)
+	if status != http.StatusConflict || len(fake.stored) != 0 || len(fake.queues) != 0 || len(fake.prints) != 0 {
+		t.Fatalf("%d %s", status, answer)
+	}
+}
+
+func TestQueueOptInAndDisabling(t *testing.T) {
+	fake, connect := newFakeConnect(t, coreOne)
+	m, server, _ := newTestModule(t, connect.URL)
+	for i, enabled := range []bool{false, true, false} {
+		m.settings.SendPrintsToQueue = enabled
+		body, kind := prusaSlicerUpload(t, true, "", []string{"first.gcode", "second.gcode", "third.gcode"}[i], []byte("G28"))
+		status, answer := send(t, http.MethodPost, server.URL+"/api/files/local", goodToken, kind, body)
+		if status != http.StatusCreated {
+			t.Fatalf("%d %s", status, answer)
+		}
+	}
+	if len(fake.queues) != 1 || len(fake.prints) != 2 {
+		t.Fatalf("queues=%v prints=%v", fake.queues, fake.prints)
+	}
+}
+
+func TestQueueUsesSelectedPrinter(t *testing.T) {
+	other := device{ID: "11111111-2222-3333-4444-555555555555", Name: "MK4S 12345-0000"}
+	fake, connect := newFakeConnect(t, coreOne, other)
+	m, server, _ := newTestModule(t, connect.URL)
+	m.settings.SendPrintsToQueue = true
+	for _, printer := range []string{coreOne.ID, other.ID} {
+		body, kind := prusaSlicerUpload(t, true, "", "part.gcode", []byte("G28"))
+		status, answer := send(t, http.MethodPost, server.URL+"/"+printer+"/api/files/local", goodToken, kind, body)
+		if status != http.StatusCreated {
+			t.Fatalf("%d %s", status, answer)
+		}
+	}
+	if strings.Join(fake.queueDevices, ",") != coreOne.ID+","+other.ID || len(fake.prints) != 0 {
+		t.Fatalf("devices=%v prints=%v", fake.queueDevices, fake.prints)
+	}
+}
+
+func TestQueueUploadBoundsLongUTF8Filename(t *testing.T) {
+	for _, tc := range []struct{ name, filename string }{{"ascii boundary", strings.Repeat("a", 249) + ".gcode"}, {"multibyte boundary", strings.Repeat("界", 83) + ".gcode"}, {"short name", "short.bgcode"}} {
+		t.Run(tc.name, func(t *testing.T) {
+			filename := tc.filename
+			fake, connect := newFakeConnect(t, coreOne)
+			fake.storageDir = t.TempDir()
+			m, server, _ := newTestModule(t, connect.URL)
+			m.settings.SendPrintsToQueue = true
+			for range 2 {
+				body, kind := prusaSlicerUpload(t, true, "", filename, []byte("G28"))
+				status, answer := send(t, http.MethodPost, server.URL+"/api/files/local", goodToken, kind, body)
+				if status != http.StatusCreated {
+					t.Fatalf("%d %s", status, answer)
+				}
+			}
+			if len(fake.queues) != 2 || fake.queues[0]["path"] == fake.queues[1]["path"] {
+				t.Fatalf("queues=%v", fake.queues)
+			}
+			for _, entry := range fake.queues {
+				name := path.Base(entry["path"])
+				if len(name) > 222 || !utf8.ValidString(name) || path.Ext(name) != path.Ext(filename) {
+					t.Fatalf("invalid stored name %q (%d bytes)", name, len(name))
+				}
+			}
+		})
+	}
+}
+
+func TestQueueProblemReachesUploadSafely(t *testing.T) {
+	for _, tc := range []struct{ name, body, want string }{
+		{"full", `{"code":"simple-queue/QUEUE_FULL","detail":"queue full"}`, "simple-queue/QUEUE_FULL"},
+		{"credential in detail", `{"code":"simple-queue/QUEUE_FULL","detail":"` + goodToken + `"}`, "simple-queue/QUEUE_FULL"},
+		{"untrusted code", `{"code":"` + goodToken + `","detail":"` + goodToken + `"}`, "queue did not confirm"},
+		{"malformed", `bad ` + goodToken, "queue did not confirm"},
+		{"oversized", `{"code":"simple-queue/QUEUE_FULL","detail":"` + strings.Repeat("x", 4096) + `"}`, "queue did not confirm"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake, connect := newFakeConnect(t, coreOne)
+			fake.queueStatus, fake.queueBody = http.StatusConflict, tc.body
+			m, server, _ := newTestModule(t, connect.URL)
+			m.settings.SendPrintsToQueue = true
+			body, kind := prusaSlicerUpload(t, true, "", "part.gcode", []byte("G28"))
+			status, answer := send(t, http.MethodPost, server.URL+"/api/files/local", goodToken, kind, body)
+			if status != http.StatusConflict || !strings.Contains(answer, tc.want) || strings.Contains(answer, goodToken) || !strings.Contains(answer, "check the queue before retrying") || len(fake.stored) != 1 || len(fake.prints) != 0 {
+				t.Fatalf("%d %s stored=%v prints=%v", status, answer, fake.stored, fake.prints)
+			}
+		})
+	}
 }

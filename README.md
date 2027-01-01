@@ -118,6 +118,7 @@ Set in the instance's `config:` block, like any module setting:
 | `connect_url` | `http://127.0.0.1:8080` | Where the extension reaches Connect's API. The default is the server it runs inside; change it if Connect's API listens on another port. |
 | `storage` | `local` | The Connect storage uploads are kept in. |
 | `folder` | `slicer-uploads` | The folder inside that storage. |
+| `send_prints_to_queue` | `false` | Send print requests to the standard queue instead of direct printing. |
 | `printer_storage` | `usb` | The printer's storage a file is sent to for printing. |
 
 ```yaml
@@ -246,6 +247,23 @@ described in [the example extension's README](https://github.com/prusa3d/prusa-c
   [prusa3d/prusa-connect#7](https://github.com/prusa3d/prusa-connect/issues/7).
 - The build and release setup follows
   [prusa3d/prusa-connect-extension-example](https://github.com/prusa3d/prusa-connect-extension-example).
+
+### Optional print queue
+
+Enable **Send prints to the queue** to send slicer requests with `print=true` to
+the standard `com.github.aux.prusa3d.simple-queue` module. Files are stored under
+unique names and submitted using the slicer's credential; the credential must be a
+person allowed to read the storage, operate the printer, and operate the queue
+module instance (`operate_resource`). `print=false` remains an ordinary upload.
+The queue may start immediately if the printer is marked ready: ensure the bed is
+clear, and consult the queue's readiness and automatic-start settings.
+
+A queue error never falls back to direct printing: the error reports the stored
+file's location. A lost or invalid response can mean the entry was already added;
+check the queue before retrying, since retries can create duplicate entries and
+files. Queue uploads use random names and the storage API's no-replace behavior;
+a filename conflict is reported rather than overwriting an existing file. This
+requires a Connect storage API that honors the default no-replace contract.
 
 ## License
 

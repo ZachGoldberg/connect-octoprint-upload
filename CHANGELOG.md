@@ -3,6 +3,12 @@
 What an operator sees change when they upgrade this module, newest release
 first. `version:` in `module.yaml` is the newest heading below.
 
+## 0.1.2 - 2027-01-01
+
+### Added
+
+- Optional queue mode sends slicer print requests to the print queue instead of starting them directly.
+
 ## 0.1.1 - 2026-11-19
 
 ### Changed
